@@ -1,5 +1,6 @@
-# Temporary, for a test on a fork only. Runs the "Unit tests" job of pr-tests.yml with the same
-# commands, on the same kind of runner, but with a 60-minute limit instead of 20.
+# Temporary, for a test on a fork only. Not part of the pull request.
+# Runs on boat runners: network facts, the "Unit tests" job of pr-tests.yml (same commands, 60-minute limit),
+# and live loads of real sites with a build of the change and a build of the base.
 name: Unit tests (fork test)
 
 on:
@@ -10,18 +11,44 @@ permissions:
   contents: read
 
 jobs:
+  network:
+    name: Network facts (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [boat-large, boat]
+    steps:
+      - name: Machine and network
+        shell: bash
+        run: |
+          {
+            echo "runner: ${{ matrix.runner }}"
+            echo "cpus: $(nproc)   memory: $(free -g | awk '/Mem/{print $2}') GB   swap: $(free -g | awk '/Swap/{print $2}') GB"
+            echo "IPv6 default route: $(ip -6 route show default 2>&1 | head -1)  (empty = none)"
+            curl -6 -s -o /dev/null -m 8 -w "curl -6 www.linkedin.com: http %{http_code}\n" https://www.linkedin.com || echo "curl -6 www.linkedin.com: FAILED (exit $?)"
+            curl -4 -s -o /dev/null -m 8 -w "curl -4 www.linkedin.com: http %{http_code}\n" https://www.linkedin.com || echo "curl -4 www.linkedin.com: FAILED (exit $?)"
+            echo "resolver: $(grep -v '^#' /etc/resolv.conf | head -2 | tr '\n' ' ')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   unit:
-    name: Unit tests (${{ matrix.name }})
-    runs-on: ubuntu-24.04
+    name: Unit tests (${{ matrix.name }} on ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: with the change
+            runner: boat-large
             ref: 2bec5c123beb7eba08648801ab4fccda28576465
           - name: base main, without the change
+            runner: boat-large
             ref: df623eb0abd8a6627024ac7c903e72cb86843d05
+          - name: with the change
+            runner: boat
+            ref: 2bec5c123beb7eba08648801ab4fccda28576465
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,4 +71,51 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           start=$(date +%s)
           BLOOD_TEST_COHORT=1 BLOOD_TEST_VM=1 blood test --all-reaching 2>&1 | tee /tmp/unit.log | tail -5
-          echo "unit tests (${{ matrix.name }}): $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "unit tests (${{ matrix.name }} on ${{ matrix.runner }}): $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  live:
+    name: Live loads (${{ matrix.name }}, boat-large)
+    runs-on: boat-large
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: with the change
+            ref: 2bec5c123beb7eba08648801ab4fccda28576465
+          - name: base main, without the change
+            ref: df623eb0abd8a6627024ac7c903e72cb86843d05
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Provision compiler memory
+        shell: bash
+        run: packaging/ci/provision-compiler-memory.sh
+      - name: Build the browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation binutils >/dev/null
+          export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+          ./install.sh build
+          "$HOME/.local/bin/blood-browser" version
+      - name: Load real sites
+        shell: bash
+        run: |
+          set -u
+          BIN="$HOME/.local/bin/blood-browser"
+          HOSTS="www.linkedin.com www.cloudflare.com www.google.com www.facebook.com en.wikipedia.org www.youtube.com www.microsoft.com www.apple.com www.netflix.com www.bing.com medium.com www.paypal.com"
+          ok=0; unreach=0; other=0
+          for round in 1 2 3 4 5 6; do
+            for h in $HOSTS; do
+              "$BIN" html --timeout 15000 --wait-until domcontentloaded "https://$h/" >/tmp/out.html 2>/tmp/err.txt; rc=$?
+              if grep -qi unreachable /tmp/err.txt; then unreach=$((unreach+1))
+              elif [ "$rc" -eq 0 ] && [ "$(wc -c </tmp/out.html)" -gt 300 ]; then ok=$((ok+1))
+              else other=$((other+1)); head -c 120 /tmp/err.txt; echo
+              fi
+            done
+          done
+          echo "live loads (${{ matrix.name }}, boat-large): ok=$ok unreachable=$unreach other=$other of $((ok+unreach+other))" | tee -a "$GITHUB_STEP_SUMMARY"
