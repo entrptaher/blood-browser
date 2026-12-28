@@ -1,0 +1,47 @@
+# Temporary, for a test on a fork only. Runs the "Unit tests" job of pr-tests.yml with the same
+# commands, on the same kind of runner, but with a 60-minute limit instead of 20.
+name: Unit tests (fork test)
+
+on:
+  push:
+    branches: [ci-test-unit-tests]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit tests (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: with the change
+            ref: 2bec5c123beb7eba08648801ab4fccda28576465
+          - name: base main, without the change
+            ref: df623eb0abd8a6627024ac7c903e72cb86843d05
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Provision compiler memory
+        shell: bash
+        run: packaging/ci/provision-compiler-memory.sh
+      - name: Install compiler dependencies and Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation >/dev/null
+          ./install.sh toolchain
+      - name: Run all reaching unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          start=$(date +%s)
+          BLOOD_TEST_COHORT=1 BLOOD_TEST_VM=1 blood test --all-reaching 2>&1 | tee /tmp/unit.log | tail -5
+          echo "unit tests (${{ matrix.name }}): $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
